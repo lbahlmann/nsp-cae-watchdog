@@ -1,0 +1,24 @@
+# Mail settings (contain the SMTP password in plain text) - never commit
+mail.config.txt
+
+# Logs
+watchdog.log
+watchdog.log.1
+*.log
+
+# State and lock files
+state.json
+state-dryrun.json
+mail-state.json
+*.tmp
+running.lock
+running.since
+
+# Backups of the CAE folder
+Backup-*/
+
+# Leftover copy during install
+*.ps1.new
+
+# Pester output
+testResults.xml
