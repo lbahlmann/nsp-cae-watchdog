@@ -1,3 +1,273 @@
+<a id="deutsch"></a>
+
+**Sprache / Language:** [Deutsch](#deutsch) | [English](#english)
+
+# NSP CAE Watchdog
+
+Ein kleiner PowerShell-Watchdog für **NoSpamProxy 15.6.x**. Er erkennt die Absturzschleife der
+*Core Antispam Engine* (CAE, `amserver.exe`, auf Basis von Bitdefender) und setzt den Engine-Ordner kontrolliert und
+umkehrbar zurück. Er überbrückt die Zeit, bis Du auf NoSpamProxy 15.7 oder neuer aktualisieren kannst.
+
+Version **1.0.0**, eine Datei: `NspCaeWatchdog.ps1` (Windows PowerShell 5.1).
+
+> **Haftungsausschluss, bitte lesen**
+>
+> - Dies ist ein **inoffizielles Community-Werkzeug**. Es wird **nicht** vom Hersteller von NoSpamProxy
+>   (Net at Work GmbH) erstellt, empfohlen, geprüft oder unterstützt. "NoSpamProxy" ist eine Marke ihres Inhabers und
+>   wird hier nur genannt, um zu beschreiben, womit das Skript arbeitet.
+> - **Nutzung auf eigene Gefahr.** Das Skript stoppt und startet Dienste und verschiebt Dateien auf Deinem
+>   Mail-Gateway. Es gibt keinerlei Gewährleistung (siehe [LICENSE](LICENSE)).
+> - Es ist **nur eine Übergangslösung bis zum Update auf 15.7 oder neuer**. Die Ursache behebt es nicht.
+>   Entferne es vor dem Update (siehe [Deinstallation vor dem Update auf 15.7+](#deinstallation-vor-dem-update-auf-157)).
+> - Teste es zuerst im reinen Beobachtungsmodus.
+
+## Das Problem
+
+Seit Mitte August 2026 melden mehrere NoSpamProxy-Installationen, dass die Core Antispam Engine immer wieder abstürzt
+(siehe Thread im NoSpamProxy-Community-Forum
+["CAE Probleme"](https://forum.nospamproxy.com/threads/cae-probleme.1838/)). Typische Symptome:
+
+- Der Prozess `amserver.exe` bekommt fast jede Sekunde eine neue Prozess-ID (er stürzt ab und wird immer wieder
+  neu gestartet).
+- Nichts lauscht auf `127.0.0.1:8093`. Das NoSpamProxy-Ereignisprotokoll zeigt etwa einmal pro Sekunde:
+  `The email could not be checked using 'Integrated'.` mit `HttpRequestException` / `WebException` und
+  `SocketException ... 127.0.0.1:8093` (Verbindung abgelehnt).
+- Mails werden vorübergehend abgewiesen (zum Beispiel mit `4.7.1`), besonders Mails mit Anhängen, oder je nach
+  Regelkonfiguration alle eingehenden und ausgehenden Mails.
+- Large Files antworten unter Umständen mit "Internal Server Error".
+- Ein Neustart des Dienstes oder sogar des Servers hilft oft nicht.
+
+Die manuelle Lösung aus dem Forum-Thread: Dienst "NoSpamProxy - Core Antispam Engine" stoppen,
+`C:\ProgramData\Net at Work Mail Gateway\Core Antispam Engine` **außer `bdamserver.conf`** leeren, Dienst wieder
+starten. Der Hersteller empfiehlt zusammen mit dieser Bereinigung das Update auf mindestens 15.7.0.4925.
+
+Das Problem kann zurückkehren (zum Beispiel nach Engine- oder Signatur-Updates). Dieser Watchdog automatisiert die
+manuelle Lösung für 15.6.x-Server, die nicht sofort aktualisiert werden können, mit vielen Sicherheitsprüfungen und
+**ohne etwas zu löschen**.
+
+## Funktionsweise
+
+Das Skript installiert sich selbst als geplante Aufgabe **"NSP CAE Watchdog"**, die alle 5 Minuten unter SYSTEM
+läuft. Jeder Lauf:
+
+1. Misst etwa 60 Sekunden lang (6 Messpunkte im Abstand von 10 s) die PIDs von `amserver.exe` (nur Prozesse unterhalb
+   des Ordners der Dienst-Programmdatei oder des NoSpamProxy-Installationsordners) und ob Port `8093` lauscht
+   (ohne WMI).
+2. Ordnet das Ergebnis ein:
+   - **Healthy** (gesund): eine PID und Port 8093 lauscht (eine zusätzliche kurzlebige PID neben einer stabilen ist
+     in Ordnung).
+   - **Loop** (Schleife): Port 8093 lauscht nie, der Dienst läuft und die PIDs wechseln (innerhalb des Messfensters
+     oder seit dem vorigen Lauf, wenn dieser höchstens 12 Minuten zurückliegt).
+   - **Starting** (startet): eine junge PID (unter 10 Minuten), Port noch nicht offen: Signaturen werden noch
+     geladen, keine Aktion.
+   - **Hung** (hängt): eine alte PID, Port nie offen, kein PID-Wechsel: kein Reset, Ereignis 3001 (manuell prüfen).
+   - **Unclear** (unklar): alles andere, auch jeder Fehler bei der Portabfrage: keine Aktion.
+3. Er setzt nur zurück, wenn die Schleife in **zwei aufeinanderfolgenden Läufen** erkannt wurde (höchstens 12 Minuten
+   Abstand) und alle Sicherheitsprüfungen bestanden sind (siehe unten).
+4. **Reset** = CAE-Dienst stoppen, nur den eigenen `amserver.exe` beenden, alles im CAE-Ordner außer
+   `bdamserver.conf` nach `<Arbeitsordner>\Backup-yyyyMMdd-HHmm` **verschieben**, Dienst und die zuvor laufenden
+   abhängigen Dienste starten und bis zu 5 Minuten beobachten, bis eine stabile PID auf 8093 lauscht und alle
+   abhängigen Dienste wieder laufen.
+5. Scheitert das Verschieben auf halbem Weg, wird alles bereits Verschobene zurückverschoben (Rollback) und Ereignis
+   3001 ausgelöst.
+
+Sicherungen: Die älteste Sicherung (Zustand vor dem ersten Eingriff) bleibt immer erhalten. Andere werden nur
+gelöscht, wenn sie älter als 7 Tage sind **und** nicht zu den 3 neuesten gehören. Ordner mit Junctions oder Symlinks
+darin werden nie gelöscht.
+
+Fail closed: Bei jeder Unsicherheit wird nichts verändert und ein Fehler protokolliert.
+
+## Wann er NICHT eingreift
+
+- Die NoSpamProxy-Version ist nicht **15.6.x**, lässt sich nicht verlässlich bestimmen oder ist widersprüchlich
+  (z. B. während eines Updates). Geprüft über die Registry, ersatzweise über die Dateiversion der NSP-Dienste.
+- `msiexec` oder ein NoSpamProxy-Setup läuft (geprüft vor der Messung **und noch einmal unmittelbar vor dem Reset**).
+- Der CAE-Dienst ist deaktiviert oder bleibt bei zwei Prüfungen im Abstand von 45 Sekunden gestoppt (absichtlich
+  gestoppt).
+- In den ersten 5 Minuten nach dem Systemstart.
+- Genau ein Engine-Prozess, jünger als 10 Minuten, mit unveränderter PID (startet noch).
+- Die Portabfrage schlägt fehl ("Unclear").
+- Der letzte Reset liegt weniger als 60 Minuten zurück (Sperrzeit).
+- Es gab bereits **2 Resets innerhalb von 24 Stunden**: Dann wird nur Ereignis 3001 ausgelöst, bis Du `-Acknowledge`
+  ausführst.
+- Auf dem Laufwerk des Arbeitsordners sind weniger als 5 GB frei.
+- Die Datei `bdamserver.conf` oder der CAE-Ordner fehlt, der Dienst ist nicht eindeutig oder der Ordner von
+  `amserver.exe` lässt sich nicht bestimmen.
+- Ein anderer Watchdog-Lauf ist noch aktiv (Sperrdatei).
+
+## Voraussetzungen
+
+- Windows Server mit NoSpamProxy 15.6.x (Gateway-Rolle oder Web Portal mit der Core Antispam Engine).
+- Windows PowerShell 5.1, für Installation, Status, Mail-Einrichtung und Deinstallation als Administrator ausführen.
+
+## Installation
+
+1. Lade `NspCaeWatchdog.ps1` auf den Server, z. B. nach `C:\Setup\`, und hebe die Blockierung auf:
+   ```powershell
+   Unblock-File C:\Setup\NspCaeWatchdog.ps1
+   ```
+2. Öffne PowerShell **als Administrator**. Wir empfehlen, zuerst 24 bis 48 Stunden zu beobachten:
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Setup\NspCaeWatchdog.ps1 -ObserveOnly
+   ```
+   Im Beobachtungsmodus läuft die Aufgabe als Trockenlauf und ändert nie etwas. Ereignis 2003 ("would reset now")
+   zeigt Dir, wann er eingegriffen hätte. Suche in `watchdog.log` nach "Restart loop detected" und "Would reset".
+3. Prüfe die Zeile `Intervention allowed: NoSpamProxy 15.6...`. Steht dort `WARNING`, greift der Watchdog auf diesem
+   Server nicht ein (z. B. andere Version).
+4. Beantworte die Mail-Fragen (optional, siehe [E-Mail-Benachrichtigung](#e-mail-benachrichtigung)) oder antworte mit
+   `N`, um Mail zu überspringen.
+5. Wenn Du mit dem Beobachteten zufrieden bist, führe das Skript noch einmal **ohne** Schalter aus, um in den
+   aktiven Modus zu wechseln:
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Setup\NspCaeWatchdog.ps1
+   ```
+6. Prüfe nach etwa 15 Minuten mit `-Status`.
+
+Das Skript kopiert sich selbst nach `C:\ProgramData\NspCaeWatchdog\` (änderbar mit `-BasePath <Ordner>`), beschränkt
+diesen Ordner auf SYSTEM und Administratoren (Vererbung aus), registriert die Ereignisquelle `NspCaeWatchdog` und die
+Aufgabe. Ein erneuter Aufruf ohne Schalter aktualisiert Skript und Aufgabe und lässt die Mail-Konfiguration
+unberührt. Eine von Dir deaktivierte Aufgabe bleibt deaktiviert; aktiviere sie mit
+`Enable-ScheduledTask -TaskName 'NSP CAE Watchdog'`. Bricht das Skript mit
+"Service 'Core Antispam Engine' not found uniquely" ab, gibt es auf diesem Server keine Core Antispam Engine und es
+wurde nichts installiert.
+
+## Status
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\NspCaeWatchdog\NspCaeWatchdog.ps1 -Status
+```
+
+Zeigt die Aufgabe (Zustand, Modus, letztes Ergebnis), NSP-Version und Eingriffssperre, welche `amserver.exe`-Prozesse
+zählen, die Zustandsdateien, die Mail-Konfiguration (ohne Kennwort), Sicherungen, die letzten 10 Logzeilen und die
+letzten Ereignisse.
+
+## Schalter
+
+| Schalter | Wirkung |
+|---|---|
+| keiner | installieren oder aktualisieren (als Administrator) |
+| `-ObserveOnly` | installieren, die Aufgabe läuft nur als Trockenlauf |
+| `-Status` | Aufgabe, Versionssperre, Zustand, Mail-Konfiguration, Sicherungen, Log und Ereignisse anzeigen |
+| `-Acknowledge` | automatische Resets nach Erreichen des Limits (2 in 24 Stunden) wieder freigeben, erst nach Prüfung |
+| `-MailTest` | Test-Mail senden (als Administrator) |
+| `-MailReset` | Mail-Einstellungen erneut abfragen, z. B. nach einem Kennwortwechsel (als Administrator, interaktiv) |
+| `-DryRun` | eine Prüfung, ohne etwas zu ändern |
+| `-Uninstall` | Aufgabe entfernen und warten, bis ein laufender Lauf beendet ist |
+| `-Run` | ein Watchdog-Lauf (wird von der Aufgabe benutzt) |
+| `-BasePath <Ordner>` | Arbeitsordner (Standard `C:\ProgramData\NspCaeWatchdog`) |
+| `-CaePath <Ordner>` | CAE-Datenordner (Standard `C:\ProgramData\Net at Work Mail Gateway\Core Antispam Engine`) |
+| `-Samples <3-20>` | Anzahl der Messpunkte je Messung (Standard 6) |
+| `-SampleInterval <1-60>` | Sekunden zwischen zwei Messpunkten (Standard 10) |
+
+Log: `<Arbeitsordner>\watchdog.log` (bei 5 MB nach `watchdog.log.1` rotiert).
+Exit-Codes eines Laufs: 0 in Ordnung oder nichts zu tun, 1 Schleife erkannt (noch kein Reset) oder Trockenlauf würde
+zurücksetzen, 2 Reset erfolgreich, 3 Fehler, hängt, Reset fehlgeschlagen oder abgebrochen, Freigabe nötig.
+
+## E-Mail-Benachrichtigung
+
+Die Mail-Benachrichtigung ist **optional**. Bei einer interaktiven Installation wirst Du gefragt, ob Du sie einrichten
+möchtest, danach nach: SMTP-Server, Port (Vorschlag 587), STARTTLS (Vorschlag ja), Benutzer (leer = anonymes Relay),
+Kennwort, Absender und Empfänger (eine oder mehrere Adressen, getrennt durch `,` oder `;`). Anschließend kannst Du
+eine Test-Mail senden.
+
+- Mails gibt es für die Ereignisse **2002, 2003 und 3001**, nicht für 1000 und 2001.
+- Höchstens eine Mail je Ereignis-ID in 60 Minuten (auch wenn das Senden fehlschlägt).
+- Betreff: `[NSP CAE Watchdog] <SERVER>: <Kurztext>`. Der Text enthält den Ereignistext, die Uhrzeit und die letzten
+  20 Logzeilen.
+- Die Einstellungen liegen in `<Arbeitsordner>\mail.config.txt` (Schlüssel=Wert). **Die Datei enthält das
+  SMTP-Kennwort im Klartext.** Sie ist nur für SYSTEM und Administratoren lesbar. Lade sie nie hoch und gib sie nie
+  weiter.
+- System.Net.Mail mit TLS 1.2, wenn STARTTLS aktiv ist, Zeitlimit 30 s. Port 465 (implizites SSL) wird von
+  System.Net.Mail nicht unterstützt, nutze 587 mit STARTTLS.
+- Fehlt die Datei oder ist sie unbrauchbar, läuft der Watchdog ohne Mail weiter (eine Logzeile). Schlägt das Senden
+  fehl: Logzeile und Ereignis 3002. Das Kennwort wird nie ins Log geschrieben.
+- Ändere die Einstellungen später mit `-MailReset` und teste sie mit `-MailTest`.
+
+## Ereignis-IDs
+
+Anwendungsprotokoll, Quelle `NspCaeWatchdog`:
+
+| ID | Typ | Bedeutung | Was zu tun ist |
+|---|---|---|---|
+| 1000 | Information | Engine gesund (höchstens einmal pro Stunde), wird auch bei der Installation geschrieben | nichts |
+| 2001 | Warnung | Absturzschleife erkannt | nichts, der Reset folgt bei der zweiten Erkennung |
+| 2002 | Warnung | CAE-Ordner zurückgesetzt, mit Ergebnis (Mail) | Ergebnis im Text lesen |
+| 2003 | Warnung | Trockenlauf: würde jetzt zurücksetzen (Mail) | in der Beobachtungsphase prüfen, ob das richtig ist |
+| 3001 | Fehler | Reset abgebrochen oder fehlgeschlagen, hängende Engine, Limit erreicht, Sperrdatei blockiert, anderer Fehler (Mail) | manuell prüfen, Text lesen |
+| 3002 | Warnung | Mail-Versand fehlgeschlagen (Grund im Text) | `-MailTest`, bei Bedarf `-MailReset` |
+
+## Limit erreicht: -Acknowledge
+
+Nach 2 automatischen Resets innerhalb von 24 Stunden setzt der Watchdog nicht mehr zurück und löst bei jeder weiteren
+Schleife 3001 aus (höchstens eine Mail pro Stunde).
+
+1. Suche die Ursache (Dienst, Log, Hersteller-Support). Ein dritter Reset hilft selten.
+2. Wenn automatische Resets wieder laufen dürfen:
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\NspCaeWatchdog\NspCaeWatchdog.ps1 -Acknowledge
+   ```
+   Die Sperrzeit von 60 Minuten nach dem letzten Reset gilt weiterhin.
+
+## Wartung an NoSpamProxy
+
+- Den CAE-Dienst absichtlich zu stoppen ist unbedenklich; der Watchdog greift dann nicht ein.
+- Bei Wartungsarbeiten mit laufendem Dienst, die länger als 10 Minuten dauern: Deaktiviere zuerst die Aufgabe,
+  sonst könnte der Watchdog sie als Schleife werten. Ein erneuter Aufruf des Skripts aktiviert sie nicht wieder.
+
+## Deinstallation vor dem Update auf 15.7+
+
+Entferne den Watchdog **vor** dem Update von NoSpamProxy. Die Versionssperre (er greift nur bei 15.6.x ein) ist eine
+zusätzliche Absicherung, kein Ersatz für diesen Schritt.
+
+1. Als Administrator:
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\NspCaeWatchdog\NspCaeWatchdog.ps1 -Uninstall
+   ```
+   Ist ein Watchdog-Lauf aktiv (womöglich mitten in einem Reset), wartet das Skript bis zu 10 Minuten. Starte das
+   Update erst, wenn "No watchdog run active any more" angezeigt wird.
+2. Prüfe, dass die Aufgabe weg ist: `Get-ScheduledTask 'NSP CAE Watchdog'` muss einen Fehler melden.
+3. Installiere den Watchdog nach dem Update **nicht** wieder. Er ist nur eine Brücke bis 15.7.
+4. Lösche `C:\ProgramData\NspCaeWatchdog\mail.config.txt` von Hand (Kennwort im Klartext).
+
+`-Uninstall` entfernt nur die Aufgabe. Ordner, Log, Sicherungen, `mail.config.txt` und die Ereignisquelle bleiben
+bestehen. Lösche den Ordner von Hand, wenn Du die Sicherungen nicht mehr brauchst.
+
+## Rückweg
+
+Ein Reset löscht nie etwas. So machst Du einen Reset rückgängig: CAE-Dienst stoppen, den Inhalt des Sicherungsordners
+(`<Arbeitsordner>\Backup-yyyyMMdd-HHmm`) zurück nach `C:\ProgramData\Net at Work Mail Gateway\Core Antispam Engine`
+verschieben, Dienst starten. Der Zustand vor dem allerersten Eingriff liegt in der ältesten Sicherung.
+
+## Einschränkungen
+
+- Nur für NoSpamProxy **15.6.x**; auf anderen Versionen tut er absichtlich nichts.
+- Er behandelt das Symptom (Absturzschleife), nicht die Ursache. Kehrt die Schleife nach jedem Reset schnell zurück,
+  stoppt ihn das Limit von 2 Resets in 24 Stunden. Wende Dich dann an den Hersteller-Support und plane das Update.
+- Eine "hängende" Engine (ein Prozess, Port nie offen, keine Neustarts) wird gemeldet, nicht zurückgesetzt.
+- Die Erkennung stützt sich auf Port 8093 und den Prozessnamen `amserver.exe`, wie NoSpamProxy 15.6 sie nutzt. Ändert
+  der Hersteller eines von beiden, lautet das Ergebnis "Unclear" und es passiert nichts.
+- Zwischen Beginn einer Schleife und dem Reset vergehen bis zu etwa 10 Minuten (zwei Läufe im 5-Minuten-Takt).
+- Mail über System.Net.Mail: kein implizites SSL (Port 465), kein OAuth.
+- Getestet mit Windows PowerShell 5.1 (Pester-Tests mit Mocks). Nicht an jedem NoSpamProxy-Aufbau getestet.
+
+## Tests
+
+Pester-5-Tests (nutzen nur TestDrive; Ereignisprotokoll, SMTP, Aufgabenplanung, Dienste und Prozesse sind gemockt):
+
+```powershell
+powershell.exe -NoProfile -Command "Invoke-Pester -Path .\tests -Output Detailed"
+```
+
+## Lizenz
+
+MIT, siehe [LICENSE](LICENSE). Copyright (c) 2026 Lars Bahlmann.
+
+---
+
+<a id="english"></a>
+
+**Sprache / Language:** [Deutsch](#deutsch) | [English](#english)
+
 # NSP CAE Watchdog
 
 A small PowerShell watchdog for **NoSpamProxy 15.6.x** that detects the restart loop of the
@@ -139,6 +409,8 @@ the state files, the mail configuration (without password), backups, the last 10
 | `-Run` | one watchdog run (used by the task) |
 | `-BasePath <folder>` | working folder (default `C:\ProgramData\NspCaeWatchdog`) |
 | `-CaePath <folder>` | CAE data folder (default `C:\ProgramData\Net at Work Mail Gateway\Core Antispam Engine`) |
+| `-Samples <3-20>` | samples per measurement (default 6) |
+| `-SampleInterval <1-60>` | seconds between two samples (default 10) |
 
 Log: `<working folder>\watchdog.log` (rotated to `watchdog.log.1` at 5 MB).
 Exit codes of a run: 0 ok/nothing to do, 1 loop detected (no reset yet) or dry run would reset, 2 reset succeeded,
@@ -240,32 +512,3 @@ powershell.exe -NoProfile -Command "Invoke-Pester -Path .\tests -Output Detailed
 ## License
 
 MIT - see [LICENSE](LICENSE). Copyright (c) 2026 Lars Bahlmann.
-
----
-
-## Deutsche Kurzfassung
-
-**Inoffizielles Community-Werkzeug, nicht vom Hersteller von NoSpamProxy, ohne Gewähr und auf eigene Gefahr. Nur
-eine Übergangslösung bis zum Update auf 15.7 oder neuer.**
-
-- **Problem:** Die Core Antispam Engine (`amserver.exe`) von NoSpamProxy 15.6 stürzt in einer Schleife ab (neue
-  Prozess-ID fast jede Sekunde), Port `127.0.0.1:8093` lauscht nicht, Mails werden temporär abgewiesen
-  ("The email could not be checked using 'Integrated'"). Siehe Forum-Thread
-  ["CAE Probleme"](https://forum.nospamproxy.com/threads/cae-probleme.1838/).
-- **Was das Skript tut:** Geplante Aufgabe "NSP CAE Watchdog" alle 5 Minuten unter SYSTEM. Erkennt es die Schleife
-  in zwei Läufen hintereinander, stoppt es den Dienst, **verschiebt** den Inhalt des CAE-Ordners (außer
-  `bdamserver.conf`) in eine Sicherung, startet Dienst und abhängige Dienste neu und prüft den Erfolg. Es löscht
-  nichts; scheitert das Verschieben, rollt es zurück.
-- **Sicherungen:** nur bei 15.6.x, nie während eines Setups, nicht bei absichtlich gestopptem Dienst, höchstens
-  2 Resets in 24 Stunden (danach nur Meldung bis `-Acknowledge`), 60 Minuten Sperre nach jedem Reset.
-- **Installation:** Als Administrator `NspCaeWatchdog.ps1 -ObserveOnly` (erst 24 bis 48 Stunden beobachten),
-  danach ohne Schalter. Arbeitsordner `C:\ProgramData\NspCaeWatchdog`.
-- **Mail (optional):** Bei der Installation fragt das Skript SMTP-Server, Port (587), STARTTLS (ja), Benutzer,
-  Kennwort, Absender und Empfänger ab; mit `N` ganz weglassen. Das Kennwort steht im Klartext in
-  `mail.config.txt` (nur SYSTEM und Administratoren).
-- **Status:** `-Status`. **Ereignisse:** Anwendungsprotokoll, Quelle `NspCaeWatchdog` (1000, 2001, 2002, 2003,
-  3001, 3002).
-- **Vor dem Update auf 15.7+:** `-Uninstall` ausführen, warten bis "No watchdog run active any more" erscheint,
-  danach nicht wieder installieren und `mail.config.txt` von Hand löschen.
-- **Rückweg:** Dienst stoppen, Inhalt der Sicherung `Backup-JJJJMMTT-HHMM` zurück in den CAE-Ordner verschieben,
-  Dienst starten.
